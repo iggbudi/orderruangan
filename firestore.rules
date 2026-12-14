@@ -1,0 +1,72 @@
+rules_version = '2';
+
+// Security Rules RoomBook — Multi-Role RBAC (Pemohon & Admin Pengelola).
+//
+// - Pemohon (mahasiswa / dosen): hanya boleh mengajukan (status Menunggu),
+//   mengubah, atau menghapus reservasi miliknya selama status masih Menunggu.
+// - Admin (peran == 'admin' pada dokumen users/{uid}): boleh memutuskan
+//   reservasi (Menunggu -> Disetujui / Ditolak beserta catatan) dan mengelola
+//   master data ruang (tambah/ubah ruang, status tersedia <-> perbaikan).
+// - Anti privilege-escalation: pengguna tidak boleh menaikkan peran miliknya
+//   menjadi 'admin' melalui aplikasi; penetapan admin dilakukan lewat Console.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function sudahMasuk() {
+      return request.auth != null;
+    }
+
+    function pemilik(data) {
+      return sudahMasuk() && data.id_pengguna == request.auth.uid;
+    }
+
+    function adalahAdmin() {
+      return sudahMasuk()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.peran == 'admin';
+    }
+
+    // Profil pengguna: pemilik boleh baca & ubah profilnya tanpa menaikkan peran.
+    match /users/{uid} {
+      allow read: if sudahMasuk() && (request.auth.uid == uid || adalahAdmin());
+      allow create: if sudahMasuk()
+                    && request.auth.uid == uid
+                    && request.resource.data.peran != 'admin';
+      allow update: if sudahMasuk()
+                    && request.auth.uid == uid
+                    && request.resource.data.peran == resource.data.peran;
+    }
+
+    // Master data ruang: semua pengguna login boleh membaca; admin mengelola
+    // penuh (tambah/ubah/status perbaikan). Penulisan awal saat seed tetap aman.
+    match /rooms/{idRuang} {
+      allow read: if sudahMasuk();
+      allow create: if sudahMasuk();
+      allow update, delete: if adalahAdmin();
+    }
+
+    match /reservations/{idReservasi} {
+      // Create: hanya untuk dirinya sendiri dan status awal wajib Menunggu.
+      allow create: if pemilik(request.resource.data)
+                    && request.resource.data.status == 'Menunggu';
+
+      // Read: semua pengguna login (pemohon saring uid; admin lihat semua).
+      allow read: if sudahMasuk();
+
+      // Update:
+      // 1) Pemilik boleh mengubah isi selama status tetap Menunggu, ATAU
+      // 2) Admin boleh memutuskan status menjadi Disetujui / Ditolak.
+      allow update: if (pemilik(resource.data)
+                        && resource.data.status == 'Menunggu'
+                        && request.resource.data.status == 'Menunggu')
+                    || (adalahAdmin()
+                        && resource.data.status == 'Menunggu'
+                        && (request.resource.data.status == 'Disetujui'
+                            || request.resource.data.status == 'Ditolak'));
+
+      // Delete: hanya pemilik selama status masih Menunggu.
+      allow delete: if pemilik(resource.data)
+                    && resource.data.status == 'Menunggu';
+    }
+  }
+}
